@@ -1,4 +1,4 @@
-name: Build SwarArrangerAI VST3 (Windows x64)
+name: Build SwarArrangerAI Standalone (Windows x64)
 
 on:
   push:
@@ -16,11 +16,11 @@ jobs:
       - name: Configure CMake
         run: cmake -B build -A x64
 
-      - name: Build VST3 Release
-        run: cmake --build build --config Release --target SwarArrangerAI_VST3 --parallel
+      - name: Build Standalone EXE Release
+        run: cmake --build build --config Release --target SwarArrangerAI_Standalone --parallel
 
-      - name: Upload VST3 Artifact
+      - name: Upload Standalone EXE Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: SwarArrangerAI-Windows-x64-VST3
-          path: build/SwarArrangerAI_artefacts/Release/VST3/SwarArrangerAI.vst3
+          name: SwarArrangerAI-Windows-x64-Standalone
+          path: build/SwarArrangerAI_artefacts/Release/Standalone/SwarArrangerAI.exe
