@@ -33,15 +33,20 @@ public:
     void getStateInformation(juce::MemoryBlock& destData) override;
     void setStateInformation(const void* data, int sizeInBytes) override;
 
-    // UI Actions
-    void startAnalysis();
-    void stopAndGenerate();
-    void toggleInternalPreview();
-    juce::File exportMidiToTemp(int trackFilter);
+    // Standalone Actions
+    bool loadVocalFile(const juce::File& audioFile, juce::String& statusOut);
+    void regenerateArrangement();
+    void togglePlayback();
+    void stopPlayback();
+    juce::File exportMidiFile(int trackFilter, const juce::File& targetFolder);
 
-    bool getIsAnalyzing() const { return isAnalyzing.load(); }
-    bool getIsInternalPreviewPlaying() const { return internalPreviewPlaying.load(); }
+    bool getIsPlaying() const { return isPlaying.load(); }
     double getCurrentPlayheadBeat() const { return currentPlayheadBeat.load(); }
+    juce::String getLoadedFileName() const
+    {
+        const juce::ScopedLock sl(dataLock);
+        return loadedVocalName;
+    }
 
     swar::ArrangementData getArrangementSnapshot() const
     {
@@ -55,19 +60,19 @@ private:
     static juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout();
 
     mutable juce::CriticalSection dataLock;
+    juce::AudioFormatManager formatManager;
     swar::IndianMusicEngine engine;
     swar::ArrangementData arrangement;
     swar::SimpleSynth synth;
 
-    std::atomic<bool> isAnalyzing { false };
-    std::atomic<bool> internalPreviewPlaying { false };
+    std::vector<float> vocalMonoData;
+    double vocalSampleRate = 44100.0;
+    juce::String loadedVocalName { "No vocal loaded (Demo Mode)" };
+
+    std::atomic<bool> isPlaying { false };
     std::atomic<double> currentPlayheadBeat { 0.0 };
 
     double currentSampleRate = 44100.0;
-    double lastHostBpm = 110.0;
-    double prevBeat = -1.0;
-    bool wasPlaying = false;
-    std::vector<float> monoTemp;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(SwarArrangerAudioProcessor)
 };

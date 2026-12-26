@@ -75,17 +75,18 @@ struct AnalysisFrame
 {
     double timeSec = 0.0;
     float rms = 0.0f;
-    int pitchClass = -1; // 0..11 or -1 if unvoiced
+    int pitchClass = -1;
     bool isOnset = false;
 };
 
 struct ArrangementData
 {
-    int rootNote = 0;       // 0 = C
-    int thaatIndex = 0;     // Index in kIndianThaats
+    int rootNote = 9;
+    int thaatIndex = 1;
     double bpm = 110.0;
     Genre activeGenre = Genre::Romantic;
     PianoStyle pianoStyle = PianoStyle::GenrePattern;
+    int preIntroBars = 4;
     int totalBars = 16;
     std::vector<BarInfo> bars;
     std::vector<NoteEvent> notes;
@@ -122,6 +123,20 @@ public:
         prevRms = 0.0f;
     }
 
+    void analyzeWholeMonoBuffer(const float* monoData, int numSamples, double sampleRate)
+    {
+        resetAnalysis(sampleRate);
+        if (monoData == nullptr || numSamples <= 0)
+            return;
+
+        const int chunkSize = 4096;
+        for (int offset = 0; offset < numSamples; offset += chunkSize)
+        {
+            int count = std::min(chunkSize, numSamples - offset);
+            pushAudioBlock(monoData + offset, count);
+        }
+    }
+
     void pushAudioBlock(const float* monoData, int numSamples)
     {
         for (int i = 0; i < numSamples; ++i)
@@ -139,12 +154,15 @@ public:
         }
     }
 
-    ArrangementData buildArrangement(double hostBpm, int bpmMode, double manualBpm,
+    bool hasAnalyzedData() const { return !frames.empty(); }
+
+    ArrangementData buildArrangement(int bpmMode, double manualBpm,
                                      Genre requestedGenre, int preIntroBars, int outroBars,
                                      PianoStyle requestedPianoStyle = PianoStyle::GenrePattern)
     {
         ArrangementData out;
         out.pianoStyle = requestedPianoStyle;
+        out.preIntroBars = preIntroBars;
 
         // 1. Detect Overall Indian Scale / Thaat
         std::array<float, 12> globalChroma {};
@@ -187,15 +205,13 @@ public:
         }
         else
         {
-            out.rootNote = 9;    // A
-            out.thaatIndex = 1;  // Asavari (Natural Minor)
+            out.rootNote = 9;
+            out.thaatIndex = 1;
         }
 
-        // 2. Determine BPM (0=Host Sync, 1=Auto Vocal, 2=Manual)
+        // 2. Determine BPM (0=Auto Vocal BPM, 1=Manual BPM)
         double detectedBpm = estimateBpm(onsetTimes);
         if (bpmMode == 0)
-            out.bpm = (hostBpm >= 50.0 && hostBpm <= 220.0) ? hostBpm : 110.0;
-        else if (bpmMode == 1)
             out.bpm = detectedBpm;
         else
             out.bpm = std::clamp(manualBpm, 60.0, 180.0);

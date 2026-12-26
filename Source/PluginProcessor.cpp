@@ -3,11 +3,11 @@
 
 SwarArrangerAudioProcessor::SwarArrangerAudioProcessor()
     : AudioProcessor(BusesProperties()
-                     .withInput("Input", juce::AudioChannelSet::stereo(), true)
                      .withOutput("Output", juce::AudioChannelSet::stereo(), true)),
       apvts(*this, nullptr, "PARAMS", createParameterLayout())
 {
-    arrangement = engine.buildArrangement(110.0, 0, 110.0, swar::Genre::Romantic, 4, 4, swar::PianoStyle::GenrePattern);
+    formatManager.registerBasicFormats();
+    arrangement = engine.buildArrangement(0, 110.0, swar::Genre::Romantic, 4, 4, swar::PianoStyle::GenrePattern);
 }
 
 juce::AudioProcessorValueTreeState::ParameterLayout SwarArrangerAudioProcessor::createParameterLayout()
@@ -16,7 +16,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout SwarArrangerAudioProcessor::
 
     p.push_back(std::make_unique<juce::AudioParameterChoice>(
         "bpmMode", "BPM Mode",
-        juce::StringArray{ "FL Host Sync", "Auto Vocal BPM", "Manual BPM" }, 0));
+        juce::StringArray{ "Auto Vocal BPM", "Manual BPM" }, 0));
 
     p.push_back(std::make_unique<juce::AudioParameterFloat>(
         "manualBpm", "Manual BPM",
@@ -39,6 +39,8 @@ juce::AudioProcessorValueTreeState::ParameterLayout SwarArrangerAudioProcessor::
         juce::StringArray{ "4 Bars", "8 Bars" }, 0));
 
     p.push_back(std::make_unique<juce::AudioParameterFloat>(
+        "vocalVol", "Vocal Vol", 0.0f, 1.0f, 0.90f));
+    p.push_back(std::make_unique<juce::AudioParameterFloat>(
         "pianoVol", "Indian Piano Vol", 0.0f, 1.0f, 0.85f));
     p.push_back(std::make_unique<juce::AudioParameterFloat>(
         "bassVol", "Bass Vol", 0.0f, 1.0f, 0.75f));
@@ -47,18 +49,13 @@ juce::AudioProcessorValueTreeState::ParameterLayout SwarArrangerAudioProcessor::
     p.push_back(std::make_unique<juce::AudioParameterFloat>(
         "hookVol", "Intro/Mid Hook Vol", 0.0f, 1.0f, 0.75f));
 
-    p.push_back(std::make_unique<juce::AudioParameterBool>(
-        "muteMusic", "Mute Music Preview", false));
-
     return { p.begin(), p.end() };
 }
 
-void SwarArrangerAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
+void SwarArrangerAudioProcessor::prepareToPlay(double sampleRate, int /*samplesPerBlock*/)
 {
     currentSampleRate = sampleRate > 0.0 ? sampleRate : 44100.0;
     synth.prepare(currentSampleRate);
-    monoTemp.resize((size_t)std::max(512, samplesPerBlock), 0.0f);
-    prevBeat = -1.0;
 }
 
 bool SwarArrangerAudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts) const
@@ -67,19 +64,60 @@ bool SwarArrangerAudioProcessor::isBusesLayoutSupported(const BusesLayout& layou
         || layouts.getMainOutputChannelSet() == juce::AudioChannelSet::mono();
 }
 
-void SwarArrangerAudioProcessor::startAnalysis()
+bool SwarArrangerAudioProcessor::loadVocalFile(const juce::File& audioFile, juce::String& statusOut)
 {
-    const juce::ScopedLock sl(dataLock);
-    internalPreviewPlaying.store(false);
-    synth.allNotesOff();
-    engine.resetAnalysis(currentSampleRate);
-    isAnalyzing.store(true);
+    if (!audioFile.existsAsFile())
+    {
+        statusOut = "File not found.";
+        return false;
+    }
+
+    std::unique_ptr<juce::AudioFormatReader> reader(formatManager.createReaderFor(audioFile));
+    if (reader == nullptr)
+    {
+        statusOut = "Unsupported audio format (use WAV, MP3, FLAC, or OGG).";
+        return false;
+    }
+
+    // Cap at 6 minutes to keep RAM safe on mobile/GameHub
+    const int64_t maxSamples = (int64_t)(reader->sampleRate * 360.0);
+    const int numSamples = (int)std::min<int64_t>(reader->lengthInSamples, maxSamples);
+    if (numSamples <= 0)
+    {
+        statusOut = "Audio file is empty.";
+        return false;
+    }
+
+    juce::AudioBuffer<float> tempBuf((int)reader->numChannels, numSamples);
+    reader->read(&tempBuf, 0, numSamples, 0, true, true);
+
+    std::vector<float> mono((size_t)numSamples, 0.0f);
+    const int chCount = tempBuf.getNumChannels();
+    for (int i = 0; i < numSamples; ++i)
+    {
+        float sum = 0.0f;
+        for (int ch = 0; ch < chCount; ++ch)
+            sum += tempBuf.getSample(ch, i);
+        mono[(size_t)i] = sum / (float)std::max(1, chCount);
+    }
+
+    isPlaying.store(false);
+    {
+        const juce::ScopedLock sl(dataLock);
+        synth.allNotesOff();
+        vocalMonoData = std::move(mono);
+        vocalSampleRate = reader->sampleRate > 0.0 ? reader->sampleRate : 44100.0;
+        loadedVocalName = audioFile.getFileName();
+        engine.analyzeWholeMonoBuffer(vocalMonoData.data(), (int)vocalMonoData.size(), vocalSampleRate);
+    }
+
+    regenerateArrangement();
+    statusOut = "Analyzed: " + audioFile.getFileName();
+    return true;
 }
 
-void SwarArrangerAudioProcessor::stopAndGenerate()
+void SwarArrangerAudioProcessor::regenerateArrangement()
 {
-    isAnalyzing.store(false);
-
     int bpmMode = (int)apvts.getRawParameterValue("bpmMode")->load();
     double manualBpm = (double)apvts.getRawParameterValue("manualBpm")->load();
     int genreIdx = (int)apvts.getRawParameterValue("genre")->load();
@@ -91,31 +129,33 @@ void SwarArrangerAudioProcessor::stopAndGenerate()
     int outBars = (outroIdx == 0) ? 4 : 8;
 
     const juce::ScopedLock sl(dataLock);
-    arrangement = engine.buildArrangement(lastHostBpm, bpmMode, manualBpm,
+    arrangement = engine.buildArrangement(bpmMode, manualBpm,
                                           (swar::Genre)genreIdx, preBars, outBars,
                                           (swar::PianoStyle)pianoStyleIdx);
     synth.allNotesOff();
-    prevBeat = -1.0;
     currentPlayheadBeat.store(0.0);
 }
 
-void SwarArrangerAudioProcessor::toggleInternalPreview()
+void SwarArrangerAudioProcessor::togglePlayback()
 {
-    bool next = !internalPreviewPlaying.load();
-    internalPreviewPlaying.store(next);
+    bool next = !isPlaying.load();
+    isPlaying.store(next);
     if (!next)
     {
         const juce::ScopedLock sl(dataLock);
         synth.allNotesOff();
     }
-    else
-    {
-        currentPlayheadBeat.store(0.0);
-        prevBeat = -0.001;
-    }
 }
 
-juce::File SwarArrangerAudioProcessor::exportMidiToTemp(int trackFilter)
+void SwarArrangerAudioProcessor::stopPlayback()
+{
+    isPlaying.store(false);
+    currentPlayheadBeat.store(0.0);
+    const juce::ScopedLock sl(dataLock);
+    synth.allNotesOff();
+}
+
+juce::File SwarArrangerAudioProcessor::exportMidiFile(int trackFilter, const juce::File& targetFolder)
 {
     auto snap = getArrangementSnapshot();
     juce::String suffix = (trackFilter == 0) ? "Indian_Piano_Chords"
@@ -124,8 +164,11 @@ juce::File SwarArrangerAudioProcessor::exportMidiToTemp(int trackFilter)
                         : (trackFilter == 3) ? "Indian_Intro_Mid_Hook"
                                              : "Indian_Full_Song";
 
+    if (!targetFolder.exists())
+        targetFolder.createDirectory();
+
     juce::String fileName = "SwarArranger_" + suffix + "_" + juce::String((int)snap.bpm) + "BPM.mid";
-    juce::File outFile = juce::File::getSpecialLocation(juce::File::tempDirectory).getChildFile(fileName);
+    juce::File outFile = targetFolder.getChildFile(fileName);
     swar::IndianMusicEngine::exportMidiFile(snap, trackFilter, outFile);
     return outFile;
 }
@@ -133,70 +176,22 @@ juce::File SwarArrangerAudioProcessor::exportMidiToTemp(int trackFilter)
 void SwarArrangerAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages)
 {
     juce::ScopedNoDenormals noDenormals;
+    buffer.clear();
+
+    if (!isPlaying.load())
+        return;
+
     const int numSamples = buffer.getNumSamples();
     const int numChannels = buffer.getNumChannels();
 
-    // 1. Read DAW Transport
-    bool hostPlaying = false;
-    double hostPpq = 0.0;
-
-    if (auto* ph = getPlayHead())
-    {
-        if (auto pos = ph->getPosition())
-        {
-            if (pos->getBpm().hasValue())
-                lastHostBpm = *pos->getBpm();
-            hostPlaying = pos->getIsPlaying();
-            if (pos->getPpqPosition().hasValue())
-                hostPpq = *pos->getPpqPosition();
-        }
-    }
-
-    // 2. Capture Vocal if Analyzing
-    if (isAnalyzing.load() && numChannels > 0)
-    {
-        if ((int)monoTemp.size() < numSamples)
-            monoTemp.resize((size_t)numSamples);
-
-        for (int i = 0; i < numSamples; ++i)
-        {
-            float sum = 0.0f;
-            for (int ch = 0; ch < numChannels; ++ch)
-                sum += buffer.getSample(ch, i);
-            monoTemp[(size_t)i] = sum / (float)numChannels;
-        }
-
-        const juce::ScopedLock sl(dataLock);
-        engine.pushAudioBlock(monoTemp.data(), numSamples);
-        return; // Keep vocal dry during analysis
-    }
-
-    // 3. Playback Generated Arrangement (DAW Sync OR Internal Preview)
-    bool shouldPlay = hostPlaying || internalPreviewPlaying.load();
-    bool muted = apvts.getRawParameterValue("muteMusic")->load() > 0.5f;
-
-    if (!shouldPlay)
-    {
-        if (wasPlaying)
-        {
-            const juce::ScopedLock sl(dataLock);
-            synth.allNotesOff();
-            wasPlaying = false;
-            prevBeat = -1.0;
-        }
-        return;
-    }
-
-    wasPlaying = true;
     const juce::ScopedLock sl(dataLock);
 
     double activeBpm = arrangement.bpm > 40.0 ? arrangement.bpm : 110.0;
-    double beatsInBlock = ((double)numSamples / currentSampleRate) * (activeBpm / 60.0);
+    double beatsPerSample = (activeBpm / 60.0) / currentSampleRate;
     double totalBeats = (double)std::max(4, arrangement.totalBars) * 4.0;
 
-    double startBeat = hostPlaying ? std::fmod(std::max(0.0, hostPpq), totalBeats)
-                                   : currentPlayheadBeat.load();
-    double endBeat = startBeat + beatsInBlock;
+    double startBeat = currentPlayheadBeat.load();
+    double endBeat = startBeat + beatsPerSample * (double)numSamples;
 
     if (endBeat >= totalBeats)
     {
@@ -205,6 +200,7 @@ void SwarArrangerAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, 
         startBeat = 0.0;
     }
 
+    // 1. Trigger Synth Notes
     for (const auto& n : arrangement.notes)
     {
         double noteEnd = n.startBeat + n.durationBeats;
@@ -222,17 +218,38 @@ void SwarArrangerAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, 
         }
     }
 
-    currentPlayheadBeat.store(endBeat);
-    prevBeat = endBeat;
-
-    if (!muted)
+    // 2. Mix Loaded Vocal aligned after Pre-Intro Bars
+    float vVol = apvts.getRawParameterValue("vocalVol")->load();
+    if (!vocalMonoData.empty() && vVol > 0.001f)
     {
-        float pVol = apvts.getRawParameterValue("pianoVol")->load();
-        float bVol = apvts.getRawParameterValue("bassVol")->load();
-        float dVol = apvts.getRawParameterValue("padVol")->load();
-        float hVol = apvts.getRawParameterValue("hookVol")->load();
-        synth.renderAdd(buffer, pVol, bVol, dVol, hVol);
+        double preIntroBeats = (double)arrangement.preIntroBars * 4.0;
+        double secPerBeat = 60.0 / activeBpm;
+
+        for (int s = 0; s < numSamples; ++s)
+        {
+            double beatNow = startBeat + beatsPerSample * (double)s;
+            if (beatNow >= preIntroBeats)
+            {
+                double vocalSec = (beatNow - preIntroBeats) * secPerBeat;
+                int idx = (int)(vocalSec * vocalSampleRate);
+                if (idx >= 0 && idx < (int)vocalMonoData.size())
+                {
+                    float vs = vocalMonoData[(size_t)idx] * vVol;
+                    for (int ch = 0; ch < numChannels; ++ch)
+                        buffer.addSample(ch, s, vs);
+                }
+            }
+        }
     }
+
+    // 3. Render Music Layers
+    float pVol = apvts.getRawParameterValue("pianoVol")->load();
+    float bVol = apvts.getRawParameterValue("bassVol")->load();
+    float dVol = apvts.getRawParameterValue("padVol")->load();
+    float hVol = apvts.getRawParameterValue("hookVol")->load();
+    synth.renderAdd(buffer, pVol, bVol, dVol, hVol);
+
+    currentPlayheadBeat.store(endBeat);
 }
 
 void SwarArrangerAudioProcessor::getStateInformation(juce::MemoryBlock& destData)
